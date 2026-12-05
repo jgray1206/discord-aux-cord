@@ -1,0 +1,5 @@
+discord.py[voice]>=2.7.1
+# davey 0.2 breaks discord.py 2.7.1's voice encryption (bot "plays" but nobody hears it).
+# Remove this pin once a discord.py release newer than 2.7.1 supports davey 0.2.
+davey>=0.1.6,<0.2
+sounddevice>=0.5
