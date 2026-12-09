@@ -1,6 +1,6 @@
 # discord-aux-cord
 
-**Stream any app's audio into a Discord voice channel.** A tiny self-hosted bot for Windows: route one app's audio into a virtual cable, and the bot plays it in voice for everyone. Everything else on your PC stays on your headphones; only the app you route goes to the bot.
+**Stream any app's audio into a Discord voice channel.** A tiny self-hosted bot for **Windows and Linux**: route one app's audio into a virtual cable, and the bot plays it in voice for everyone. Everything else on your PC stays on your headphones; only the app you route goes to the bot.
 
 - Share your own music or DJ sets, a podcast, a soundboard, a game's soundtrack, or the audio for a watch party.
 - Works with any app that plays sound, since it captures the audio output rather than integrating with the app.
@@ -13,7 +13,7 @@ Your app ──► CABLE Input ══(VB-CABLE)══► CABLE Output ──► 
 
 You hear it the same way your friends do: through the bot in Discord.
 
-Setup takes about 15 minutes, once.
+Setup takes about 15 minutes, once. Step 1 is the same everywhere; then follow **Windows** (steps 2–4) or jump to **[Linux](#linux-bazzite-fedora-ubuntu-steamos-)**.
 
 ---
 
@@ -23,7 +23,7 @@ Setup takes about 15 minutes, once.
 2. Left sidebar → **Bot** → **Reset Token** → **Copy**. Keep it handy for step 4. ⚠️ Treat it like a password.
 3. That's it. Leave everything else on its defaults (no special intents needed).
 
-## 2. Run setup (3 min)
+## 2. Run setup (3 min) — Windows
 
 1. Download this repo (**Code → Download ZIP**, or `git clone`) and put it somewhere permanent, e.g. `C:\discord-aux-cord`.
 2. Double-click **`setup.bat`**. It:
@@ -34,7 +34,7 @@ Setup takes about 15 minutes, once.
      2. Right-click **`VBCABLE_Setup_x64.exe`** → **Run as administrator** → **Install Driver**.
      3. **Reboot**, then run `setup.bat` again.
 
-## 3. Route your app into the cable (2 min)
+## 3. Route your app into the cable (2 min) — Windows
 
 1. Start playing something in the app you want to share. Windows only lists apps while they're making sound.
 2. Open **Settings → System → Sound → Volume mixer** (Win 11) or **App volume and device preferences** (Win 10). Shortcut: Win+R → `ms-settings:apps-volume`.
@@ -46,7 +46,7 @@ The app goes silent on your PC now. That's expected: once the bot joins, you'll 
 
 Don't turn on "Listen to this device" for CABLE Output. You'd hear everything twice, once direct and once slightly delayed through Discord.
 
-## 4. Start the bot
+## 4. Start the bot — Windows
 
 1. Double-click **`start.bat`**.
 2. The first time, it asks for your **bot token**. Paste it (right-click pastes in the console) → Enter. It's saved to `token.txt`, which never gets committed (see `.gitignore`).
@@ -75,7 +75,7 @@ Open your app → double-click `start.bat` → `/join`. The audio routing from s
 
 - **Better sound:** voice channel settings → **Bitrate** → slide it to the max (96 kbps without server boosts).
 - **Leave the app's own volume slider at max** (and at 100 in the Windows Volume mixer). The bot hears whatever level the app outputs, so changing it changes the volume for everyone.
-- **Different capture device:** set the `AUDIO_DEVICE` environment variable to part of another input device's name (default: `CABLE Output`).
+- **Different capture device (Windows):** set the `AUDIO_DEVICE` environment variable to part of another input device's name (default: `CABLE Output`). Linux: see the Linux section.
 - To stop the bot: close the window, or press Ctrl+C.
 
 ## Troubleshooting
@@ -92,6 +92,63 @@ Open your app → double-click `start.bat` → `/join`. The audio routing from s
 | `Discord rejected that token` | Reset the token in the Developer Portal and run `start.bat` again. |
 | No `/join` command | Make sure you used the invite link printed by the bot (it includes the commands permission). Restart Discord. |
 | Choppy audio | Usually the channel bitrate or your upload speed. Close heavy uploads/streams. |
+
+---
+
+## Linux (Bazzite, Fedora, Ubuntu, SteamOS, ...)
+
+No VB-CABLE needed. While the bot runs, it creates its own virtual speaker called **Aux-Cord** in PipeWire (or PulseAudio), and streams whatever plays into it. Close the bot and the virtual speaker disappears, so routed apps fall back to your normal speakers.
+
+```
+Your app ──► Aux-Cord (virtual speaker) ──► bot ──► Discord voice channel ──► everyone (you too)
+```
+
+Do step 1 (create the Discord bot) first, then:
+
+### L2. Run setup
+
+Open a terminal in the repo folder and run:
+
+```bash
+./setup.sh
+```
+
+It makes a Python virtual environment, installs the bot's packages, and checks that `pactl`/`parec` and the Opus voice codec are there. Bazzite and Fedora already have everything. If something's missing, it prints the exact `dnf`/`apt` command to fix it.
+
+### L3. Start the bot
+
+```bash
+./start.sh
+```
+
+Same as Windows from here: paste your token the first time, open the printed invite link once, then `/join` in a voice channel.
+
+### L4. Route your app to Aux-Cord
+
+Start the bot first (the Aux-Cord speaker only exists while it's running), then start playing something in the app you want to share:
+
+- **KDE Plasma** (Bazzite default, Fedora KDE): click the speaker icon in the taskbar → **Applications** tab → click the menu (⋮) next to the app → pick **Aux-Cord**.
+- **GNOME, or anywhere else:** install **pavucontrol** (`flatpak install flathub org.pulseaudio.pavucontrol`), open it → **Playback** tab → set the app's dropdown to **Aux-Cord**.
+
+PipeWire remembers the choice for that app. If the app was already playing before you started the bot, you may need to pick Aux-Cord again.
+
+**Check it works:** the bot prints a `[level]` line every few seconds. While the app plays, it should show bars, not `SILENT`.
+
+**Every time after that:** `./start.sh` → open your app → `/join`. Stop the bot with Ctrl+C or by closing the terminal.
+
+**Different source:** set `AUDIO_DEVICE` to the exact name of any PulseAudio/PipeWire source to capture that instead of making the Aux-Cord speaker. List them with `pactl list short sources`. For example, to stream *everything* you hear, use your headphones' `.monitor` source.
+
+### Linux troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `[level] SILENT` while music plays | The app isn't routed to **Aux-Cord** (step L4). Pause and play once after changing it. |
+| No **Aux-Cord** in the app's device list | The bot isn't running. Start it first, then pick the device. |
+| `Could not find pactl` / `parec` | `sudo dnf install pulseaudio-utils` (Fedora) or `sudo apt install pulseaudio-utils` (Ubuntu). Bazzite has it already. |
+| `Opus voice codec (libopus) is missing` | `sudo dnf install opus` or `sudo apt install libopus0`. |
+| A leftover **Aux-Cord** speaker after a crash | Harmless: start and quit the bot once and it cleans it up. |
+
+The other troubleshooting rows above (token, `/join` missing, E2EE, bitrate, choppy audio) apply on Linux too.
 
 ---
 

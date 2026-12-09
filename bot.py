@@ -1,9 +1,11 @@
 """
 discord-aux-cord: stream any app's audio into a Discord voice channel.
 
-Captures whatever is playing into the "CABLE Output" virtual audio device
-(VB-CABLE) and streams it into a Discord voice channel. Route any app
-(music player, game, browser, ...) to "CABLE Input" and it goes to the bot.
+Windows: captures whatever is playing into the "CABLE Output" virtual audio
+device (VB-CABLE). Route any app to "CABLE Input" and it goes to the bot.
+
+Linux (PipeWire/PulseAudio): creates a virtual speaker called "Aux-Cord" while
+the bot runs and captures its monitor. Route any app to "Aux-Cord".
 
 Commands (slash commands in Discord):
   /join            bot joins the voice channel you're in
@@ -16,18 +18,32 @@ import array
 import asyncio
 import os
 import queue
+import shutil
+import signal
+import subprocess
 import sys
 import threading
+import time
 
 import discord
 from discord import app_commands
-import sounddevice as sd
+
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import sounddevice as sd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(HERE, "token.txt")
+START_CMD = "start.bat" if IS_WINDOWS else "./start.sh"
 
-# Name (or part of the name) of the input device to capture from.
-DEVICE_HINT = os.environ.get("AUDIO_DEVICE", "CABLE Output")
+# Windows: name (or part of the name) of the input device to capture from.
+# Linux: exact name of a PulseAudio/PipeWire source to capture instead of the
+#        bot's own "Aux-Cord" sink (e.g. "alsa_output.....monitor").
+DEVICE_HINT = os.environ.get("AUDIO_DEVICE", "CABLE Output" if IS_WINDOWS else "")
+
+# Linux virtual sink the bot creates while it runs.
+LINUX_SINK = "aux_cord"
+LINUX_SINK_LABEL = "Aux-Cord"
 
 SAMPLE_RATE = 48000                     # Discord wants 48 kHz...
 CHANNELS = 2                            # ...stereo...
@@ -69,60 +85,19 @@ def load_token() -> str:
 # --------------------------------------------------------------------------
 # Audio capture
 # --------------------------------------------------------------------------
-def find_device():
-    """Return (device_index, device_name, is_wasapi) for the capture device."""
-    devices = sd.query_devices()
-    hostapis = sd.query_hostapis()
-    matches = []
-    for i, d in enumerate(devices):
-        if d["max_input_channels"] > 0 and DEVICE_HINT.lower() in d["name"].lower():
-            api = hostapis[d["hostapi"]]["name"]
-            matches.append((i, d["name"], "WASAPI" in api))
-    if not matches:
-        inputs = "\n".join(f"   - {d['name']}" for d in devices if d["max_input_channels"] > 0)
-        fail(
-            f'Could not find an audio input named "{DEVICE_HINT}".\n'
-            "Is VB-CABLE installed? (https://vb-audio.com/Cable/ - reboot after installing)\n\n"
-            f"Input devices I can see:\n{inputs}"
-        )
-    # Prefer WASAPI (best quality on Windows, can resample for us).
-    matches.sort(key=lambda m: not m[2])
-    return matches[0]
-
-
-class Capture:
-    """Reads PCM from the capture device into a small queue of 20 ms frames."""
+class FrameQueue:
+    """Chops raw PCM into 20 ms frames and keeps a small, low-latency queue of them."""
 
     def __init__(self):
         self.frames: "queue.Queue[bytes]" = queue.Queue(maxsize=MAX_BUFFERED_FRAMES)
         self._buf = bytearray()
         self._lock = threading.Lock()
         self.peak = 0  # loudest sample since last check (0-32767), for the level meter
-        self.stream = None
         self.device_name = None
 
-    def start(self):
-        idx, name, wasapi = find_device()
-        self.device_name = name
-        extra = sd.WasapiSettings(auto_convert=True) if wasapi else None
-        try:
-            self.stream = sd.RawInputStream(
-                device=idx,
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=FRAME_SAMPLES,
-                callback=self._callback,
-                extra_settings=extra,
-            )
-            self.stream.start()
-        except Exception as e:
-            fail(f'Could not open "{name}": {e}')
-
-    def _callback(self, indata, frames, time_info, status):
+    def _ingest(self, data: bytes):
         with self._lock:
-            data = bytes(indata)
-            samples = array.array("h", data)
+            samples = array.array("h", data[: len(data) - len(data) % 2])
             if samples:
                 self.peak = max(self.peak, max(samples), -min(samples))
             self._buf += data
@@ -148,6 +123,155 @@ class Capture:
                 self.frames.get_nowait()
             except queue.Empty:
                 return
+
+    def stop(self):
+        pass
+
+
+def find_device():
+    """Return (device_index, device_name, is_wasapi) for the capture device."""
+    devices = sd.query_devices()
+    hostapis = sd.query_hostapis()
+    matches = []
+    for i, d in enumerate(devices):
+        if d["max_input_channels"] > 0 and DEVICE_HINT.lower() in d["name"].lower():
+            api = hostapis[d["hostapi"]]["name"]
+            matches.append((i, d["name"], "WASAPI" in api))
+    if not matches:
+        inputs = "\n".join(f"   - {d['name']}" for d in devices if d["max_input_channels"] > 0)
+        fail(
+            f'Could not find an audio input named "{DEVICE_HINT}".\n'
+            "Is VB-CABLE installed? (https://vb-audio.com/Cable/ - reboot after installing)\n\n"
+            f"Input devices I can see:\n{inputs}"
+        )
+    # Prefer WASAPI (best quality on Windows, can resample for us).
+    matches.sort(key=lambda m: not m[2])
+    return matches[0]
+
+
+class WindowsCapture(FrameQueue):
+    """Reads PCM from the VB-CABLE device via PortAudio."""
+
+    def start(self):
+        idx, name, wasapi = find_device()
+        self.device_name = name
+        extra = sd.WasapiSettings(auto_convert=True) if wasapi else None
+        try:
+            self.stream = sd.RawInputStream(
+                device=idx,
+                samplerate=SAMPLE_RATE,
+                channels=CHANNELS,
+                dtype="int16",
+                blocksize=FRAME_SAMPLES,
+                callback=lambda indata, frames, t, status: self._ingest(bytes(indata)),
+                extra_settings=extra,
+            )
+            self.stream.start()
+        except Exception as e:
+            fail(f'Could not open "{name}": {e}')
+
+
+class LinuxCapture(FrameQueue):
+    """Creates a virtual "Aux-Cord" speaker and records its monitor with parec/pw-record."""
+
+    def __init__(self):
+        super().__init__()
+        self.proc = None
+        self._stopping = False
+
+    @staticmethod
+    def _pactl(*args) -> str:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True, check=True).stdout
+
+    def _sink_modules(self):
+        """IDs of null-sink modules we loaded (also catches leftovers from a crashed run)."""
+        out = self._pactl("list", "short", "modules")
+        return [line.split()[0] for line in out.splitlines()
+                if "module-null-sink" in line and f"sink_name={LINUX_SINK} " in line + " "]
+
+    def _ensure_sink(self):
+        if not shutil.which("pactl"):
+            fail(
+                "Could not find `pactl`, which the bot uses to create its virtual speaker.\n"
+                "Fedora:  sudo dnf install pulseaudio-utils\n"
+                "Ubuntu/Debian:  sudo apt install pulseaudio-utils"
+            )
+        try:
+            if self._sink_modules():
+                return  # left over from a previous run; reuse it
+            self._pactl(
+                "load-module", "module-null-sink",
+                f"sink_name={LINUX_SINK}",
+                f"sink_properties=device.description={LINUX_SINK_LABEL}",
+                f"rate={SAMPLE_RATE}", f"channels={CHANNELS}",
+            )
+        except subprocess.CalledProcessError as e:
+            fail(f"Couldn't create the {LINUX_SINK_LABEL} virtual speaker: {e.stderr.strip() or e}\n"
+                 "Is PipeWire (or PulseAudio) running?")
+
+    def _record_cmd(self):
+        if DEVICE_HINT:
+            source, sink = DEVICE_HINT, None
+        else:
+            source, sink = f"{LINUX_SINK}.monitor", LINUX_SINK
+        fmt = [f"--rate={SAMPLE_RATE}", f"--channels={CHANNELS}"]
+        if shutil.which("parec"):
+            return ["parec", "-d", source, "--raw", "--format=s16le", *fmt, "--latency-msec=20"]
+        if shutil.which("pw-record"):
+            target = ["--target", sink, "-P", "stream.capture.sink=true"] if sink else ["--target", source]
+            return ["pw-record", "--raw", *target, *fmt, "--format=s16", "--latency=20ms", "-"]
+        fail(
+            "Could not find `parec` or `pw-record` to record audio.\n"
+            "Fedora:  sudo dnf install pulseaudio-utils\n"
+            "Ubuntu/Debian:  sudo apt install pulseaudio-utils"
+        )
+
+    def start(self):
+        if not DEVICE_HINT:
+            self._ensure_sink()
+        self.device_name = DEVICE_HINT or f"{LINUX_SINK_LABEL} (virtual speaker)"
+        cmd = self._record_cmd()
+        self._spawn(cmd)
+        time.sleep(0.3)
+        if self.proc.poll() is not None:
+            err = self.proc.stderr.read().decode(errors="replace").strip()
+            fail(f"Recorder exited right away: {err or cmd}")
+        threading.Thread(target=self._reader, args=(cmd,), daemon=True).start()
+
+    def _spawn(self, cmd):
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+    def _reader(self, cmd):
+        while not self._stopping:
+            data = self.proc.stdout.read(FRAME_BYTES)
+            if data:
+                self._ingest(data)
+                continue
+            if self._stopping:
+                return
+            # Recorder died (e.g. the audio server restarted). Bring everything back.
+            print("[audio] recorder stopped, restarting...")
+            time.sleep(1)
+            try:
+                if not DEVICE_HINT:
+                    self._ensure_sink()
+                self._spawn(cmd)
+            except BaseException as e:  # fail() raises SystemExit; don't kill the thread silently
+                print(f"[audio] couldn't restart recorder: {e}")
+
+    def stop(self):
+        self._stopping = True
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        if not DEVICE_HINT:
+            try:
+                for mod in self._sink_modules():
+                    self._pactl("unload-module", mod)
+            except Exception:
+                pass
+
+
+Capture = WindowsCapture if IS_WINDOWS else LinuxCapture
 
 
 class CaptureSource(discord.AudioSource):
@@ -206,7 +330,8 @@ class MusicBot(discord.Client):
                     enc = "E2EE ?"
                 status += f" | {vc.channel.name}: {'playing' if vc.is_playing() else 'NOT playing'}, {enc}"
             if peak == 0:
-                print(f"[level] SILENT (capture is all zeros){status}  <- see README 'nobody hears anything'")
+                hint = "see README 'nobody hears anything'" if IS_WINDOWS else f"is your app's output set to {LINUX_SINK_LABEL}?"
+                print(f"[level] SILENT (capture is all zeros){status}  <- {hint}")
             else:
                 print(f"[level] {pct:3d}% {bar:<20}{status}")
 
@@ -223,6 +348,8 @@ class MusicBot(discord.Client):
         )
         print(f"Logged in as {self.user}  (in {len(self.guilds)} server(s))")
         print(f"Capturing audio from: {self.capture.device_name}")
+        if not IS_WINDOWS and not DEVICE_HINT:
+            print(f"Send an app's sound to the bot by setting its output to \"{LINUX_SINK_LABEL}\" (see README).")
         print(f"\nInvite link (open once to add the bot to your server):\n  {invite}\n")
         print("Ready! In Discord, hop in a voice channel and type /join")
 
@@ -283,14 +410,25 @@ def main():
     token = load_token()
     capture = Capture()
     capture.start()
+
+    if not IS_WINDOWS:
+        # Closing the terminal window sends SIGHUP; make sure the virtual speaker goes away.
+        def bail(*_):
+            capture.stop()
+            os._exit(0)
+        signal.signal(signal.SIGHUP, bail)
+        signal.signal(signal.SIGTERM, bail)
+
     bot = build_bot(capture)
     try:
         bot.run(token, log_handler=None)
     except discord.LoginFailure:
         os.remove(TOKEN_FILE)
-        fail("Discord rejected that token. I deleted token.txt - run start.bat again and paste a fresh one.")
+        fail(f"Discord rejected that token. I deleted token.txt - run {START_CMD} again and paste a fresh one.")
     except discord.PrivilegedIntentsRequired:
         fail("Unexpected: privileged intents required. Check the bot settings in the Developer Portal.")
+    finally:
+        capture.stop()
 
 
 if __name__ == "__main__":
